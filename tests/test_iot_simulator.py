@@ -15,6 +15,10 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SIM_DIR = REPO_ROOT / "iot-simulator"
 REAL_CSV = REPO_ROOT / "data" / "raw" / "Smart_Grid_Asset_Management_50000.csv"
+if not REAL_CSV.exists():
+    _fallback = REPO_ROOT / "ai-service" / "data" / "raw" / "Smart_Grid_Asset_Management_50000.csv"
+    if _fallback.exists():
+        REAL_CSV = _fallback
 
 CSV_HEADER = (
     "Asset_ID,Asset_Type,Region,City,Temperature,Load_Percentage,"
@@ -437,3 +441,23 @@ def test_real_dataset_has_expected_columns():
     first_line = REAL_CSV.read_text(encoding="utf-8-sig").splitlines()[0]
     for column in simulator.REQUIRED_COLUMNS:
         assert column in first_line.split(",")
+
+
+def test_wait_for_services_healthcheck_functions(monkeypatch):
+    """Verifies pre-start socket check for EMQX and Database services."""
+    monkeypatch.setattr(healthcheck, "check_tcp_port", lambda host, port, timeout=3.0: True)
+    assert healthcheck.wait_for_services(timeout_s=1.0) is True
+
+    monkeypatch.setattr(healthcheck, "check_tcp_port", lambda host, port, timeout=3.0: False)
+    assert healthcheck.wait_for_services(timeout_s=0.1, retry_delay_s=0.05) is False
+
+
+def test_esp32_hardware_toolchain_configured():
+    """Verifies that the ESP32 PlatformIO hardware build toolchain is authoritatively configured."""
+    pio_ini = REPO_ROOT / "iot-firmware" / "platformio.ini"
+    assert pio_ini.exists(), "platformio.ini must be present in iot-firmware"
+    content = pio_ini.read_text(encoding="utf-8")
+    assert "platform = espressif32" in content
+    assert "board = esp32dev" in content
+    assert "framework = arduino" in content
+    assert (REPO_ROOT / "iot-firmware" / "src" / "main.cpp").exists()

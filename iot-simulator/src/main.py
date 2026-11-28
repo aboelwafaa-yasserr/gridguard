@@ -31,12 +31,27 @@ from src.simulator import MqttPublisher, MqttSettings, PublishFn, replay
 
 LOGGER = logging.getLogger("iot-simulator")
 
-DEFAULT_CSV = (
-    Path(__file__).resolve().parents[2]
-    / "data"
-    / "raw"
-    / "Smart_Grid_Asset_Management_50000.csv"
-)
+def get_default_csv_path() -> Path:
+    """Resolve smart grid CSV dataset with fallback to ai-service data folder."""
+    primary = (
+        Path(__file__).resolve().parents[2]
+        / "data"
+        / "raw"
+        / "Smart_Grid_Asset_Management_50000.csv"
+    )
+    if primary.exists():
+        return primary
+    fallback = (
+        Path(__file__).resolve().parents[2]
+        / "ai-service"
+        / "data"
+        / "raw"
+        / "Smart_Grid_Asset_Management_50000.csv"
+    )
+    return fallback if fallback.exists() else primary
+
+
+DEFAULT_CSV = get_default_csv_path()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -68,6 +83,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--limit", type=int, default=None, help="Stop after N messages")
     run.add_argument("--once", action="store_true", help="Do not loop the CSV")
+    run.add_argument(
+        "--wait-services",
+        action="store_true",
+        default=os.getenv("WAIT_FOR_SERVICES", "").lower() in ("1", "true", "yes"),
+        help="Wait for EMQX and Database to report healthy before starting",
+    )
 
     inject = sub.add_parser(
         "inject", parents=[common], help="Send a burst of synthetic faults"
@@ -128,6 +149,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             if args.interval < 0:
                 raise ValueError("--interval must be 0 or more")
+            if getattr(args, "wait_services", False) and not args.dry_run:
+                from src.healthcheck import wait_for_services
+                db_host = os.getenv("POSTGRES_HOST", "localhost")
+                db_port = int(os.getenv("POSTGRES_PORT", "5432"))
+                wait_for_services(settings.host, settings.port, db_host, db_port, timeout_s=15.0)
             LOGGER.info("Replaying %s", args.csv)
             touch_heartbeat()  # lets the container healthcheck pass right away
             sent = replay(
