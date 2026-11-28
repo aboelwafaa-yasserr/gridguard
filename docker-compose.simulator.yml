@@ -1,0 +1,43 @@
+# GridGuard - IoT simulator overlay.
+# Adds the simulator to the dev stack WITHOUT changing docker-compose.dev.yml.
+#
+# Start:  docker compose -f docker-compose.dev.yml -f docker-compose.simulator.yml up -d --build
+# Stop:   docker compose -f docker-compose.dev.yml -f docker-compose.simulator.yml down
+#
+# The simulator starts only after EMQX and PostgreSQL report "healthy".
+# Secrets are never written here. They come from the local .env file (git-ignored).
+
+services:
+  iot-simulator:
+    build:
+      context: ./iot-simulator
+    container_name: gridguard-iot-simulator
+    environment:
+      MQTT_HOST: emqx
+      MQTT_PORT: "1883"
+      MQTT_USERNAME: ${MQTT_USERNAME:-}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+      SIMULATOR_INTERVAL_SECONDS: ${SIMULATOR_INTERVAL_SECONDS:-1.0}
+    volumes:
+      - ./data/raw:/data/raw:ro
+    depends_on:
+      emqx:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "src.healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - gridguard-net
