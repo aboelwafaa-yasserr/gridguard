@@ -91,3 +91,6 @@ ai-service/data/
 ai-service/data/raw/*.csv
 data/raw/*.csv
 
+deployments/emqx/certs/
+deployments/emqx/auth_bootstrap.csv
+deployments/emqx/mqtt_credentials.env
