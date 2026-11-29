@@ -1,0 +1,34 @@
+services:
+  emqx:
+    image: ${EMQX_IMAGE:-emqx/emqx:5.8.0}
+    container_name: ${EMQX_CONTAINER_NAME:-gridguard-emqx-secure}
+    restart: unless-stopped
+    ports:
+      - "8883:8883"
+    environment:
+      EMQX_NODE__NAME: ${EMQX_NODE_NAME:-emqx@127.0.0.1}
+      EMQX_NODE__COOKIE: ${EMQX_NODE_COOKIE:-gridguard_secure_cookie}
+      EMQX_ALLOW_ANONYMOUS: "false"
+    volumes:
+      - ./emqx/emqx.conf:/opt/emqx/etc/emqx.conf:ro
+      - ./emqx/acl.conf:/opt/emqx/etc/acl.conf:ro
+      - ./emqx/certs:/opt/emqx/etc/certs:ro
+      - ./emqx/auth_bootstrap.csv:/opt/emqx/etc/auth_bootstrap.csv:ro
+      - emqx_secure_data:/opt/emqx/data
+    networks:
+      - iot_secure_net
+    healthcheck:
+      test: ["CMD", "/opt/emqx/bin/emqx", "ctl", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+networks:
+  iot_secure_net:
+    name: ${IOT_DOCKER_NETWORK:-gridguard_iot_secure_net}
+    driver: bridge
+
+volumes:
+  emqx_secure_data:
+    name: ${EMQX_SECURE_DATA_VOLUME:-gridguard_emqx_secure_data}
