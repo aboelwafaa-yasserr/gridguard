@@ -1,0 +1,39 @@
+# GridGuard - Bandit baseline security rules (Sprint 2).
+#
+# Only the tests listed under "tests" run. They cover the three baseline
+# problems from the sprint plus a few closely related ones.
+#
+# Local run (from the repo root):
+#   bandit -r backend/src ai-service/src iot-simulator/src -c security-tools/bandit/bandit_baseline.yaml
+
+tests:
+  # --- Unparameterized SQL (string-built queries) ---
+  - B608   # SQL query built with string concatenation / formatting
+
+  # --- Shell injection ---
+  - B602   # subprocess call with shell=True
+  - B604   # any function call with shell=True
+  - B605   # starting a process with a shell (os.system, os.popen)
+  - B307   # eval()
+  - B102   # exec()
+
+  # --- Weak cryptography ---
+  - B303   # MD5 / SHA1 (older Bandit versions)
+  - B324   # weak hash functions in hashlib (md5, sha1)
+  - B304   # insecure ciphers (DES, RC4, ...)
+  - B305   # insecure cipher mode (ECB)
+  - B501   # TLS certificate validation disabled
+
+  # --- Hardcoded secrets and unsafe loading ---
+  - B105   # hardcoded password string
+  - B106   # hardcoded password as function argument
+  - B107   # hardcoded password as default argument
+  - B301   # pickle
+  - B506   # yaml.load without a safe loader
+
+# Folders Bandit should not scan.
+exclude_dirs:
+  - tests
+  - .venv
+  - venv
+  - node_modules

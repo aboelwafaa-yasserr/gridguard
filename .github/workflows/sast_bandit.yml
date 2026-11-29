@@ -1,0 +1,64 @@
+name: SAST - Bandit
+
+# Runs a Bandit static security scan on every push or pull request that touches
+# the backend, the AI service or the IoT simulator.
+# This file is separate from security_baseline.yml and does not replace it.
+
+on:
+  push:
+    paths:
+      - "backend/**"
+      - "ai-service/**"
+      - "iot-simulator/**"
+      - "security-tools/bandit/**"
+      - ".github/workflows/sast_bandit.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "ai-service/**"
+      - "iot-simulator/**"
+      - "security-tools/bandit/**"
+      - ".github/workflows/sast_bandit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sast-bandit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BANDIT_CONFIG: security-tools/bandit/bandit_baseline.yaml
+  SCAN_PATHS: backend/src ai-service/src iot-simulator/src
+
+jobs:
+  bandit:
+    name: Bandit SAST scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Bandit
+        run: pip install bandit==1.8.3
+
+      # Step 1: show every finding (all severities) so developers can read them.
+      # This step never fails the build.
+      - name: Bandit report (all findings)
+        continue-on-error: true
+        run: bandit -r $SCAN_PATHS -c "$BANDIT_CONFIG" -f txt
+
+      # Step 2: the gate. Fails the build if there is any HIGH severity issue
+      # with MEDIUM or HIGH confidence.
+      #   -lll = report only HIGH severity
+      #   -ii  = report only MEDIUM and HIGH confidence
+      - name: Bandit gate (fail on High severity, Medium/High confidence)
+        run: bandit -r $SCAN_PATHS -c "$BANDIT_CONFIG" -lll -ii -f txt
