@@ -38,6 +38,7 @@ from pathlib import Path
 import os
 import pandas as pd
 import numpy as np
+from scipy import stats
 
 
 # Standard Default Column Names
@@ -47,6 +48,9 @@ DEFAULT_SEVERITY_COL = "Failure_Risk"
 DEFAULT_CAUSE_COL = "Outage_Cause"
 DEFAULT_OUTAGE_ID_COL = "Outage_ID"
 DEFAULT_ASSET_ID_COL = "Asset_ID"
+DEFAULT_WEATHER_COL = "Weather_Condition"
+DEFAULT_DURATION_COL = "Outage_Duration_Minutes"
+DEFAULT_BASELINE_WEATHER = "Sunny"
 
 UNKNOWN_CATEGORY = "Unknown"
 
@@ -716,3 +720,816 @@ class FailureDistributionEngine:
     def total_records(self) -> int:
         """Total number of cleaned failure records in the dataset."""
         return len(self._df)
+
+
+# ==============================================================================
+# Weather Impact Engine & Statistical Significance Models (Sprint 3 - Task 3/5)
+# ==============================================================================
+
+@dataclass(frozen=True)
+class WeatherConditionStats:
+    """
+    Descriptive duration and frequency metrics for a single weather condition.
+    """
+    weather_condition: str
+    count: int
+    percentage: float
+    mean_duration: float
+    median_duration: float
+    std_duration: float
+    p95_duration: float
+    is_baseline: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class RelativeRiskResult:
+    """
+    Relative risk of equipment failure under a specific weather condition
+    compared to the baseline condition (Sunny), given valid operational exposure.
+
+    Formula:
+        RR = (Failure_Rate_condition) / (Failure_Rate_baseline)
+        Where:
+            Failure_Rate = (Failures) / (Operating Exposure)
+
+    Conforms to IEEE Std 493 and epidemiological relative risk methodologies.
+    """
+    condition: str
+    baseline_condition: str
+    condition_failures: int
+    condition_exposure: float
+    baseline_failures: int
+    baseline_exposure: float
+    exposure_unit: str
+    condition_failure_rate: float
+    baseline_failure_rate: float
+    relative_risk: float
+    interpretation: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class MannWhitneyResult:
+    """
+    Results of non-parametric Mann-Whitney U test between two weather condition groups.
+    Tests whether outage duration distributions differ between conditions without
+    requiring normality assumptions.
+    """
+    condition: str
+    baseline_condition: str
+    u_statistic: float
+    p_value: float
+    p_value_adjusted: float
+    is_significant: bool
+    alpha: float
+    correction_method: str
+    condition_n: int
+    baseline_n: int
+    interpretation: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class AnovaResult:
+    """
+    Results of One-way ANOVA testing differences in mean outage duration across
+    all available weather condition groups.
+    """
+    f_statistic: float
+    p_value: float
+    is_significant: bool
+    alpha: float
+    groups_evaluated: List[str]
+    degrees_of_freedom_between: int
+    degrees_of_freedom_within: int
+    interpretation: str
+    assumption_notes: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class WeatherImpactSummary:
+    """
+    Comprehensive summary of weather impacts on grid outages.
+    """
+    total_records: int
+    baseline_condition: str
+    weather_conditions_found: List[str]
+    condition_metrics: Dict[str, WeatherConditionStats]
+    anova_result: Optional[AnovaResult]
+    pairwise_mann_whitney: Dict[str, MannWhitneyResult]
+    has_valid_exposure_data: bool
+    exposure_limitation_note: str
+    excluded_invalid_durations: int
+    missing_weather_count: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "total_records": self.total_records,
+            "baseline_condition": self.baseline_condition,
+            "weather_conditions_found": self.weather_conditions_found,
+            "condition_metrics": {k: v.to_dict() for k, v in self.condition_metrics.items()},
+            "anova_result": self.anova_result.to_dict() if self.anova_result else None,
+            "pairwise_mann_whitney": {k: v.to_dict() for k, v in self.pairwise_mann_whitney.items()},
+            "has_valid_exposure_data": self.has_valid_exposure_data,
+            "exposure_limitation_note": self.exposure_limitation_note,
+            "excluded_invalid_durations": self.excluded_invalid_durations,
+            "missing_weather_count": self.missing_weather_count,
+        }
+
+
+class WeatherImpactEngine:
+    """
+    Statistical engine analyzing relationships between atmospheric weather conditions
+    and electrical grid outage records, restoration duration distributions, and relative risks.
+
+    Key Engineering Capabilities:
+    1. Multi-condition descriptive statistics (Mean, Median, Std, P95 Outage Duration).
+    2. Rigorous Relative Risk analysis conditioned on verified operational exposure denominators.
+    3. Inferential statistical hypothesis testing:
+       - One-way ANOVA for multi-group parametric duration differences.
+       - Mann-Whitney U test with Bonferroni multiple-comparison correction for non-parametric
+         pairwise differences against the baseline condition.
+    4. Scientific rigor: Strictly distinguishes correlation in outage duration from failure causation.
+    5. In-memory precomputation for sub-millisecond FastAPI responses.
+    """
+
+    def __init__(
+        self,
+        data: Optional[Union[pd.DataFrame, str, Path]] = None,
+        weather_col: str = DEFAULT_WEATHER_COL,
+        duration_col: str = DEFAULT_DURATION_COL,
+        baseline_condition: str = DEFAULT_BASELINE_WEATHER,
+        significance_level: float = 0.05,
+    ):
+        """
+        Initialize the WeatherImpactEngine.
+
+        Args:
+            data: DataFrame or CSV file path. If None, loads from DEFAULT_BENCHMARK_PATH.
+            weather_col: Column name containing weather condition categories.
+            duration_col: Column name containing outage duration in minutes.
+            baseline_condition: Baseline weather condition for comparative analysis (default: 'Sunny').
+            significance_level: Statistical significance threshold alpha (default: 0.05).
+        """
+        self.weather_col = weather_col
+        self.duration_col = duration_col
+        self.requested_baseline = baseline_condition
+        self.alpha = significance_level
+
+        raw_df = self._load_data(data)
+
+        self._df, self.excluded_invalid_durations, self.missing_weather_count = (
+            self._clean_and_prepare(raw_df)
+        )
+
+        # Establish effective baseline
+        self.baseline_condition = self._determine_baseline()
+
+        # In-memory caches for fast retrieval
+        self._cache_condition_stats: Optional[Dict[str, WeatherConditionStats]] = None
+        self._cache_anova: Optional[AnovaResult] = None
+        self._cache_pairwise_mw: Optional[Dict[str, MannWhitneyResult]] = None
+        self._cached_summary: Optional[WeatherImpactSummary] = None
+
+    @classmethod
+    def from_benchmark(
+        cls,
+        benchmark_path: Optional[Union[str, Path]] = None,
+        **kwargs: Any,
+    ) -> "WeatherImpactEngine":
+        """Factory method to load the standard benchmark dataset."""
+        path = benchmark_path or DEFAULT_BENCHMARK_PATH
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Benchmark dataset not found at: {path}")
+        return cls(data=path, **kwargs)
+
+    # -------------------------------------------------------------------------
+    # Data Ingestion & Sanitization
+    # -------------------------------------------------------------------------
+
+    def _load_data(self, data: Optional[Union[pd.DataFrame, str, Path]]) -> pd.DataFrame:
+        """Safely loads DataFrame without mutating the caller's dataset."""
+        if data is None:
+            if os.path.exists(DEFAULT_BENCHMARK_PATH):
+                return pd.read_csv(DEFAULT_BENCHMARK_PATH)
+            return pd.DataFrame(columns=[self.weather_col, self.duration_col])
+
+        if isinstance(data, (str, Path)):
+            path_obj = Path(data)
+            if not path_obj.exists():
+                raise FileNotFoundError(f"Provided dataset file not found: {data}")
+            return pd.read_csv(path_obj)
+
+        if isinstance(data, pd.DataFrame):
+            return data.copy()
+
+        raise TypeError(f"Unsupported data source type: {type(data)}. Expected DataFrame, str, or Path.")
+
+    def _clean_and_prepare(self, raw_df: pd.DataFrame) -> Tuple[pd.DataFrame, int, int]:
+        """
+        Sanitizes data:
+        1. Ensures weather column exists and maps null/empty values to 'Unknown'.
+        2. Filters out null or negative outage durations and counts exclusions.
+        """
+        if raw_df.empty:
+            empty_df = pd.DataFrame(columns=[self.weather_col, self.duration_col])
+            return empty_df, 0, 0
+
+        df = raw_df.copy()
+        initial_len = len(df)
+
+        # 1. Weather column sanitization
+        missing_weather = 0
+        if self.weather_col not in df.columns:
+            df[self.weather_col] = UNKNOWN_CATEGORY
+            missing_weather = initial_len
+        else:
+            null_mask = df[self.weather_col].isna() | (df[self.weather_col].astype(str).str.strip() == "")
+            missing_weather = int(null_mask.sum())
+            if missing_weather > 0:
+                df[self.weather_col] = df[self.weather_col].fillna(UNKNOWN_CATEGORY)
+                df.loc[df[self.weather_col].astype(str).str.strip() == "", self.weather_col] = UNKNOWN_CATEGORY
+            df[self.weather_col] = df[self.weather_col].astype(str).str.strip()
+
+        # 2. Duration column sanitization (positive numbers only)
+        excluded_durations = 0
+        if self.duration_col not in df.columns:
+            # If duration column is missing, create safe NaN column
+            df[self.duration_col] = np.nan
+            excluded_durations = initial_len
+            df = df.iloc[0:0]  # empty
+        else:
+            # Coerce to numeric
+            df[self.duration_col] = pd.to_numeric(df[self.duration_col], errors="coerce")
+            valid_duration_mask = df[self.duration_col].notna() & (df[self.duration_col] >= 0)
+            excluded_durations = int((~valid_duration_mask).sum())
+            df = df[valid_duration_mask].copy()
+
+        return df, excluded_durations, missing_weather
+
+    def _determine_baseline(self) -> str:
+        """Determines the baseline weather condition."""
+        if self._df.empty:
+            return self.requested_baseline
+
+        available = set(self._df[self.weather_col].unique())
+        if self.requested_baseline in available:
+            return self.requested_baseline
+        if DEFAULT_BASELINE_WEATHER in available:
+            return DEFAULT_BASELINE_WEATHER
+        # Fallback to the most frequent category
+        return str(self._df[self.weather_col].value_counts().index[0])
+
+    # -------------------------------------------------------------------------
+    # Descriptive Weather Metrics
+    # -------------------------------------------------------------------------
+
+    def get_condition_stats(
+        self,
+        condition: Optional[str] = None,
+    ) -> Union[WeatherConditionStats, Dict[str, WeatherConditionStats]]:
+        """
+        Calculates descriptive statistics for weather conditions:
+        - Record count (N)
+        - Percentage of total records (%)
+        - Mean duration (minutes)
+        - Median duration (minutes)
+        - Standard deviation (minutes)
+        - 95th percentile duration (P95, minutes)
+
+        Args:
+            condition: Specific weather condition name. If None, returns all conditions.
+
+        Returns:
+            WeatherConditionStats for single condition, or Dict of all conditions.
+        """
+        if self._cache_condition_stats is None:
+            self._compute_all_condition_stats()
+
+        assert self._cache_condition_stats is not None
+
+        if condition is not None:
+            cond_key = condition.strip()
+            if cond_key in self._cache_condition_stats:
+                return self._cache_condition_stats[cond_key]
+            # If condition not found in data
+            return WeatherConditionStats(
+                weather_condition=cond_key,
+                count=0,
+                percentage=0.0,
+                mean_duration=0.0,
+                median_duration=0.0,
+                std_duration=0.0,
+                p95_duration=0.0,
+                is_baseline=(cond_key == self.baseline_condition),
+            )
+
+        return dict(self._cache_condition_stats)
+
+    def _compute_all_condition_stats(self) -> None:
+        """Computes and caches descriptive statistics for all weather conditions."""
+        total_records = len(self._df)
+        results: Dict[str, WeatherConditionStats] = {}
+
+        if total_records == 0:
+            self._cache_condition_stats = {}
+            return
+
+        unique_conditions = sorted([str(c) for c in self._df[self.weather_col].unique()])
+
+        for cond in unique_conditions:
+            cond_df = self._df[self._df[self.weather_col] == cond]
+            durations = cond_df[self.duration_col].values
+            cnt = len(durations)
+            pct = round((float(cnt) / total_records) * 100.0, 4)
+
+            if cnt == 0:
+                stats_item = WeatherConditionStats(
+                    weather_condition=cond,
+                    count=0,
+                    percentage=0.0,
+                    mean_duration=0.0,
+                    median_duration=0.0,
+                    std_duration=0.0,
+                    p95_duration=0.0,
+                    is_baseline=(cond == self.baseline_condition),
+                )
+            else:
+                mean_val = round(float(np.mean(durations)), 4)
+                median_val = round(float(np.median(durations)), 4)
+                std_val = round(float(np.std(durations, ddof=1)), 4) if cnt > 1 else 0.0
+                p95_val = round(float(np.percentile(durations, 95)), 4)
+                stats_item = WeatherConditionStats(
+                    weather_condition=cond,
+                    count=cnt,
+                    percentage=pct,
+                    mean_duration=mean_val,
+                    median_duration=median_val,
+                    std_duration=std_val,
+                    p95_duration=p95_val,
+                    is_baseline=(cond == self.baseline_condition),
+                )
+            results[cond] = stats_item
+
+        self._cache_condition_stats = results
+
+    # -------------------------------------------------------------------------
+    # Relative Risk Analysis & Exposure Verification
+    # -------------------------------------------------------------------------
+
+    def check_weather_exposure_availability(self) -> Tuple[bool, str]:
+        """
+        Inspects dataset to determine if valid operational exposure denominators exist
+        for weather conditions (e.g., weather duration hours or asset operating hours).
+
+        Returns:
+            Tuple of (has_valid_exposure: bool, limitation_explanation: str).
+        """
+        available_cols = set(self._df.columns)
+        candidate_cols = [
+            "Weather_Exposure_Hours",
+            "Operating_Hours",
+            "Exposure_Days",
+            "Weather_Duration_Hours",
+        ]
+        found = [c for c in candidate_cols if c in available_cols]
+
+        if found:
+            return True, f"Valid weather exposure column(s) detected: {found}."
+
+        total_rows = len(self._df)
+        note = (
+            f"No weather exposure denominator (e.g. total hours of Sunny vs. Storm weather) "
+            f"exists in this dataset (Total records = {total_rows:,}). All records represent "
+            f"outage events. Under IEEE Std 493 and standard reliability methodologies, "
+            f"outage record-count ratios DO NOT represent Relative Risk (RR) or failure probability multipliers. "
+            f"For example, if Storms account for 20% of outages but only 1% of annual operating hours, "
+            f"the true relative risk is vastly higher than record percentages indicate. "
+            f"True Relative Risk requires external exposure hours to be supplied."
+        )
+        return False, note
+
+    def calculate_relative_risk(
+        self,
+        condition: str,
+        condition_exposure: Optional[float] = None,
+        baseline_exposure: Optional[float] = None,
+        exposure_unit: str = "operating_hours",
+    ) -> RelativeRiskResult:
+        """
+        Calculates the true Relative Risk (RR) multiplier for a weather condition
+        relative to the baseline condition, given explicit operational exposure denominators.
+
+        Formula:
+            Rate_condition = (Failures_condition) / (Exposure_condition)
+            Rate_baseline  = (Failures_baseline)  / (Exposure_baseline)
+            Relative_Risk  = (Rate_condition) / (Rate_baseline)
+
+        Args:
+            condition: The evaluated weather condition (e.g., 'Storm', 'Rainy', 'High Wind').
+            condition_exposure: Total operating exposure units during this weather condition.
+            baseline_exposure: Total operating exposure units during the baseline condition.
+            exposure_unit: Descriptive unit of exposure (e.g. 'operating_hours', 'asset_days').
+
+        Raises:
+            ValueError: If valid positive exposure denominators are not provided.
+        """
+        if (
+            condition_exposure is None
+            or condition_exposure <= 0
+            or baseline_exposure is None
+            or baseline_exposure <= 0
+        ):
+            has_exp, exp_note = self.check_weather_exposure_availability()
+            raise ValueError(
+                f"Cannot calculate valid Relative Risk without positive exposure denominators: {exp_note}"
+            )
+
+        cond_stats = self.get_condition_stats(condition)
+        base_stats = self.get_condition_stats(self.baseline_condition)
+
+        assert isinstance(cond_stats, WeatherConditionStats)
+        assert isinstance(base_stats, WeatherConditionStats)
+
+        n_cond = cond_stats.count
+        n_base = base_stats.count
+
+        if n_base == 0:
+            raise ValueError(
+                f"Baseline condition '{self.baseline_condition}' has 0 failure records; cannot compute Relative Risk."
+            )
+
+        rate_cond = float(n_cond) / float(condition_exposure)
+        rate_base = float(n_base) / float(baseline_exposure)
+        rr = rate_cond / rate_base
+
+        interpretation = (
+            f"Equipment failure rate under '{condition}' is {rr:.4f}x relative to "
+            f"baseline '{self.baseline_condition}' ({rate_cond:.6f} vs {rate_base:.6f} "
+            f"failures per {exposure_unit})."
+        )
+
+        return RelativeRiskResult(
+            condition=condition,
+            baseline_condition=self.baseline_condition,
+            condition_failures=n_cond,
+            condition_exposure=float(condition_exposure),
+            baseline_failures=n_base,
+            baseline_exposure=float(baseline_exposure),
+            exposure_unit=exposure_unit,
+            condition_failure_rate=rate_cond,
+            baseline_failure_rate=rate_base,
+            relative_risk=round(rr, 6),
+            interpretation=interpretation,
+        )
+
+    def calculate_batch_relative_risks(
+        self,
+        exposures: Dict[str, float],
+        exposure_unit: str = "operating_hours",
+    ) -> Dict[str, RelativeRiskResult]:
+        """
+        Calculates Relative Risk multipliers for multiple weather conditions
+        against the baseline condition using a mapping of condition -> exposure.
+
+        Args:
+            exposures: Dict mapping condition names to their operational exposure values.
+                       Must include the baseline condition.
+            exposure_unit: Unit string.
+
+        Returns:
+            Dict mapping condition names to RelativeRiskResult.
+        """
+        if self.baseline_condition not in exposures:
+            raise ValueError(
+                f"Baseline condition '{self.baseline_condition}' must be present in exposures dictionary."
+            )
+
+        base_exp = exposures[self.baseline_condition]
+        results: Dict[str, RelativeRiskResult] = {}
+
+        for cond, exp in exposures.items():
+            if cond == self.baseline_condition:
+                continue
+            results[cond] = self.calculate_relative_risk(
+                condition=cond,
+                condition_exposure=exp,
+                baseline_exposure=base_exp,
+                exposure_unit=exposure_unit,
+            )
+
+        return results
+
+    # -------------------------------------------------------------------------
+    # Statistical Significance Testing (ANOVA & Mann-Whitney U)
+    # -------------------------------------------------------------------------
+
+    def run_anova(self) -> AnovaResult:
+        """
+        Performs One-way Analysis of Variance (ANOVA) to evaluate whether mean outage
+        durations differ significantly across available weather condition groups.
+
+        Requirements:
+        - At least 2 groups with N >= 2 samples each.
+        - Reports F-statistic, p-value, degrees of freedom, and Levene's variance check.
+        - Threshold: alpha = self.alpha (0.05).
+        - Explicitly documents that statistical significance does not imply causation.
+        """
+        if self._cache_anova is not None:
+            return self._cache_anova
+
+        if self._df.empty:
+            empty_res = AnovaResult(
+                f_statistic=0.0,
+                p_value=1.0,
+                is_significant=False,
+                alpha=self.alpha,
+                groups_evaluated=[],
+                degrees_of_freedom_between=0,
+                degrees_of_freedom_within=0,
+                interpretation="Dataset is empty; ANOVA cannot be computed.",
+                assumption_notes="No data available.",
+            )
+            self._cache_anova = empty_res
+            return empty_res
+
+        grouped_data: Dict[str, np.ndarray] = {}
+        for cond, group in self._df.groupby(self.weather_col):
+            durations = group[self.duration_col].dropna().values
+            if len(durations) >= 2:
+                grouped_data[str(cond)] = durations
+
+        k = len(grouped_data)
+        if k < 2:
+            single_res = AnovaResult(
+                f_statistic=0.0,
+                p_value=1.0,
+                is_significant=False,
+                alpha=self.alpha,
+                groups_evaluated=list(grouped_data.keys()),
+                degrees_of_freedom_between=0,
+                degrees_of_freedom_within=0,
+                interpretation=f"Insufficient weather groups with N>=2 samples (found {k}).",
+                assumption_notes="Requires at least 2 distinct weather condition groups.",
+            )
+            self._cache_anova = single_res
+            return single_res
+
+        groups_list = list(grouped_data.values())
+        group_names = list(grouped_data.keys())
+
+        # Compute ANOVA using scipy.stats.f_oneway
+        f_stat, p_val = stats.f_oneway(*groups_list)
+
+        total_n = sum(len(g) for g in groups_list)
+        df_between = k - 1
+        df_within = total_n - k
+
+        # Check homoscedasticity assumption via Levene test
+        try:
+            w_stat, p_levene = stats.levene(*groups_list)
+            levene_note = (
+                f"Levene test for equal variances: W={w_stat:.4f}, p={p_levene:.4f}. "
+                f"{'Variances appear homogeneous (p>=0.05).' if p_levene >= 0.05 else 'Variances differ significantly (p<0.05); consider non-parametric Mann-Whitney U results.'}"
+            )
+        except Exception as e:
+            levene_note = f"Levene test could not be evaluated: {str(e)}"
+
+        is_sig = bool(p_val < self.alpha)
+        f_val = float(f_stat) if not np.isnan(f_stat) else 0.0
+        p_val_clean = float(p_val) if not np.isnan(p_val) else 1.0
+
+        if is_sig:
+            interpretation = (
+                f"Statistically significant difference in mean outage duration across weather groups "
+                f"(F({df_between}, {df_within}) = {f_val:.4f}, p = {p_val_clean:.4e} < {self.alpha}). "
+                f"Note: This reflects differing restoration times and DOES NOT prove weather causes failure."
+            )
+        else:
+            interpretation = (
+                f"No statistically significant difference in mean outage duration across weather groups "
+                f"(F({df_between}, {df_within}) = {f_val:.4f}, p = {p_val_clean:.4f} >= {self.alpha}). "
+                f"Restoration durations appear comparable across evaluated conditions."
+            )
+
+        assumption_notes = (
+            f"{levene_note} Outage duration in grid operations is typically right-skewed; "
+            f"interpret ANOVA in tandem with non-parametric Mann-Whitney U rank-sum tests."
+        )
+
+        result = AnovaResult(
+            f_statistic=round(f_val, 4),
+            p_value=round(p_val_clean, 6),
+            is_significant=is_sig,
+            alpha=self.alpha,
+            groups_evaluated=group_names,
+            degrees_of_freedom_between=df_between,
+            degrees_of_freedom_within=df_within,
+            interpretation=interpretation,
+            assumption_notes=assumption_notes,
+        )
+
+        self._cache_anova = result
+        return result
+
+    def run_mann_whitney(
+        self,
+        condition: str,
+        comparison_condition: Optional[str] = None,
+        alpha_adjustment_m: Optional[int] = None,
+    ) -> MannWhitneyResult:
+        """
+        Performs two-sided Mann-Whitney U test between two weather condition groups.
+        Evaluates whether duration distribution (stochastic dominance / median) differs.
+
+        Args:
+            condition: Evaluated weather condition (e.g. 'Storm').
+            comparison_condition: Comparison group (default: baseline_condition, e.g. 'Sunny').
+            alpha_adjustment_m: Number of simultaneous pairwise tests m for Bonferroni correction.
+                                If provided, p_adjusted = min(1.0, p * m).
+
+        Returns:
+            MannWhitneyResult container.
+        """
+        comp_cond = comparison_condition or self.baseline_condition
+
+        cond_df = self._df[self._df[self.weather_col] == condition]
+        comp_df = self._df[self._df[self.weather_col] == comp_cond]
+
+        d1 = cond_df[self.duration_col].dropna().values
+        d2 = comp_df[self.duration_col].dropna().values
+
+        n1 = len(d1)
+        n2 = len(d2)
+
+        if n1 < 1 or n2 < 1:
+            return MannWhitneyResult(
+                condition=condition,
+                baseline_condition=comp_cond,
+                u_statistic=0.0,
+                p_value=1.0,
+                p_value_adjusted=1.0,
+                is_significant=False,
+                alpha=self.alpha,
+                correction_method="none",
+                condition_n=n1,
+                baseline_n=n2,
+                interpretation=f"Insufficient sample size for comparison ({condition}: N={n1}, {comp_cond}: N={n2}).",
+            )
+
+        # scipy.stats.mannwhitneyu
+        try:
+            u_stat, p_val = stats.mannwhitneyu(d1, d2, alternative="two-sided")
+            u_val = float(u_stat)
+            p_val_clean = float(p_val)
+        except Exception:
+            u_val = 0.0
+            p_val_clean = 1.0
+
+        # Multiple testing correction
+        m = alpha_adjustment_m if (alpha_adjustment_m and alpha_adjustment_m > 1) else 1
+        p_adj = min(1.0, p_val_clean * m)
+        correction_method = f"Bonferroni (m={m})" if m > 1 else "None (unadjusted)"
+
+        is_sig = bool(p_adj < self.alpha)
+
+        if is_sig:
+            interpretation = (
+                f"Statistically significant difference in duration distribution between '{condition}' "
+                f"and '{comp_cond}' (U = {u_val:.1f}, p_adj = {p_adj:.4e} < {self.alpha}). "
+                f"Restoration durations differ systematically between these weather regimes."
+            )
+        else:
+            interpretation = (
+                f"No statistically significant difference in duration distribution between '{condition}' "
+                f"and '{comp_cond}' (U = {u_val:.1f}, p_adj = {p_adj:.4f} >= {self.alpha}). "
+                f"Duration distributions are statistically comparable."
+            )
+
+        return MannWhitneyResult(
+            condition=condition,
+            baseline_condition=comp_cond,
+            u_statistic=round(u_val, 2),
+            p_value=round(p_val_clean, 6),
+            p_value_adjusted=round(p_adj, 6),
+            is_significant=is_sig,
+            alpha=self.alpha,
+            correction_method=correction_method,
+            condition_n=n1,
+            baseline_n=n2,
+            interpretation=interpretation,
+        )
+
+    def run_all_pairwise_mann_whitney(
+        self,
+        correction: str = "bonferroni",
+    ) -> Dict[str, MannWhitneyResult]:
+        """
+        Runs Mann-Whitney U tests for all available non-baseline weather conditions
+        against the baseline condition (Sunny), applying Bonferroni correction.
+
+        Args:
+            correction: Multiple comparison correction type ('bonferroni').
+
+        Returns:
+            Dict mapping condition name to MannWhitneyResult.
+        """
+        if self._cache_pairwise_mw is not None:
+            return dict(self._cache_pairwise_mw)
+
+        available_conditions = [
+            str(c)
+            for c in self._df[self.weather_col].unique()
+            if str(c) != self.baseline_condition
+        ]
+        available_conditions.sort()
+
+        m = len(available_conditions)
+        results: Dict[str, MannWhitneyResult] = {}
+
+        for cond in available_conditions:
+            adj_m = m if correction.lower() == "bonferroni" else 1
+            res = self.run_mann_whitney(
+                condition=cond,
+                comparison_condition=self.baseline_condition,
+                alpha_adjustment_m=adj_m,
+            )
+            results[cond] = res
+
+        self._cache_pairwise_mw = results
+        return results
+
+    # -------------------------------------------------------------------------
+    # Comprehensive Summary & Precomputation
+    # -------------------------------------------------------------------------
+
+    def get_summary(self) -> WeatherImpactSummary:
+        """
+        Returns a complete high-level summary of weather impacts on outage durations,
+        relative risk feasibility, and statistical significance tests.
+        """
+        if self._cached_summary is not None:
+            return self._cached_summary
+
+        total_records = len(self._df)
+        conditions_found = sorted([str(c) for c in self._df[self.weather_col].unique()])
+
+        cond_metrics = self.get_condition_stats()
+        assert isinstance(cond_metrics, dict)
+
+        anova_res = self.run_anova()
+        pairwise_mw = self.run_all_pairwise_mann_whitney()
+
+        has_exp, exp_note = self.check_weather_exposure_availability()
+
+        summary = WeatherImpactSummary(
+            total_records=total_records,
+            baseline_condition=self.baseline_condition,
+            weather_conditions_found=conditions_found,
+            condition_metrics=cond_metrics,
+            anova_result=anova_res,
+            pairwise_mann_whitney=pairwise_mw,
+            has_valid_exposure_data=has_exp,
+            exposure_limitation_note=exp_note,
+            excluded_invalid_durations=self.excluded_invalid_durations,
+            missing_weather_count=self.missing_weather_count,
+        )
+
+        self._cached_summary = summary
+        return summary
+
+    def precompute_all(self) -> None:
+        """
+        Precomputes all descriptive statistics, ANOVA, pairwise Mann-Whitney U tests,
+        and summary into memory for sub-millisecond API response latency.
+        """
+        self.get_condition_stats()
+        self.run_anova()
+        self.run_all_pairwise_mann_whitney()
+        self.get_summary()
+
+    @property
+    def dataframe(self) -> pd.DataFrame:
+        """Returns a copy of the cleaned working DataFrame."""
+        return self._df.copy()
+
+    @property
+    def total_records(self) -> int:
+        """Total number of valid records analyzed."""
+        return len(self._df)
+
+    @property
+    def weather_conditions(self) -> List[str]:
+        """List of available weather conditions in the dataset."""
+        return sorted([str(c) for c in self._df[self.weather_col].unique()])
+
