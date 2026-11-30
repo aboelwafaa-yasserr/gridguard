@@ -49,7 +49,9 @@ app = FastAPI(
 )
 
 # Register analytics router (Sprint 3: Outage MTTR & Failure Distributions)
+# Supports both direct path (/analytics/...) and versioned API path (/api/v1/analytics/...)
 app.include_router(analytics_router)
+app.include_router(analytics_router, prefix="/api/v1")
 
 # Static file mount for extracted equipment diagrams and images
 os.makedirs(settings.IMAGES_DIR, exist_ok=True)
