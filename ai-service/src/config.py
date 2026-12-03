@@ -34,11 +34,22 @@ class Settings(BaseSettings):
     CHROMA_PERSIST_DIR: str = str(_BASE_DIR / "data" / "chroma_db")
     CHROMA_COLLECTION_NAME: str = "substation_manuals"
 
-    # Embedding Provider ("mock", "gemini", "openai")
-    EMBEDDING_PROVIDER: str = "mock"
+    # Embedding Provider ("onnx", "gemini", "openai", "mock")
+    # "onnx"   -> local, offline Chroma ONNX `all-MiniLM-L6-v2` (384-dim), no API key.
+    # "gemini" -> Google `models/gemini-embedding-001` (3072-dim) via API (alternative).
+    # Switching provider requires re-indexing: the vector store refuses to mix
+    # embeddings from different models/dimensions in one collection.
+    EMBEDDING_PROVIDER: str = "onnx"
     EMBEDDING_MODEL_NAME: str = "models/gemini-embedding-001"
     GEMINI_API_KEY: Optional[str] = None
     OPENAI_API_KEY: Optional[str] = None
+
+    # Remote Embedding Throttling (protects against provider per-minute quota limits,
+    # e.g. Gemini free-tier embed_content limit of 100 requests/minute).
+    EMBEDDING_BATCH_SIZE: int = 20
+    EMBEDDING_MIN_INTERVAL_SEC: float = 0.7
+    EMBEDDING_MAX_RETRIES: int = 5
+    EMBEDDING_RETRY_BASE_DELAY_SEC: float = 15.0
 
     # Text Chunking Settings
     CHUNK_SIZE: int = 800
@@ -49,6 +60,13 @@ class Settings(BaseSettings):
     # Similarity score is defined as: 1.0 - distance.
     SIMILARITY_THRESHOLD: float = 0.65
     DEFAULT_TOP_K: int = 4
+
+    # PyMuPDF Table Extraction Hardening
+    # find_tables() can be very slow on irregular/vector-heavy OEM PDFs. Table
+    # extraction is therefore globally switchable and bounded; text + page
+    # metadata extraction is never affected by these settings.
+    EXTRACT_TABLES_ENABLED: bool = True
+    TABLE_EXTRACTION_MAX_ROWS: int = 200
 
 
 settings = Settings()

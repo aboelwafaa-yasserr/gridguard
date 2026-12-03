@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import { usePathname } from "next/navigation";
 import { useDashboard, NavTab } from "./DashboardContext";
 import {
   Zap,
@@ -23,6 +24,13 @@ import {
 } from "lucide-react";
 
 export function DashboardShell({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const isPublicPage =
+    pathname === "/" ||
+    pathname === "/login" ||
+    pathname === "/signup" ||
+    pathname === "/register";
+
   const {
     sidebarOpen,
     toggleSidebar,
@@ -37,6 +45,10 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
   const [substationMenuOpen, setSubstationMenuOpen] = useState(false);
   const [selectedSubstation, setSelectedSubstation] = useState("Cairo North Primary (220kV)");
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+
+  if (isPublicPage) {
+    return <>{children}</>;
+  }
 
   const navItems: { id: NavTab; label: string; icon: React.ReactNode; group: "operations" | "intelligence"; badge?: string; badgeColor?: string }[] = [
     {
