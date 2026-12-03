@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import { usePathname } from "next/navigation";
 import { useDashboard, NavTab } from "./DashboardContext";
+import { AssistantDrawer } from "../assistant/AssistantDrawer";
 import {
   Zap,
   Layers,
@@ -40,6 +41,8 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
     setActiveTab,
     searchQuery,
     setSearchQuery,
+    toggleAssistant,
+    assistantOpen,
   } = useDashboard();
 
   const [substationMenuOpen, setSubstationMenuOpen] = useState(false);
@@ -351,13 +354,13 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
 
           {/* Right: Actions, Notifications, Theme Toggle & Avatar */}
           <div className="flex items-center gap-2.5">
-            {/* Quick Tab Switcher Button */}
+            {/* Quick AI Maintenance Assistant Drawer Toggle */}
             <button
-              onClick={() => setActiveTab(activeTab === "rag" ? "inventory" : "rag")}
+              onClick={toggleAssistant}
               className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white text-xs font-semibold shadow-md shadow-blue-500/20 transition"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span>{activeTab === "rag" ? "View Inventory" : "RAG Assistant"}</span>
+              <span>{assistantOpen ? "Hide AI Copilot" : "AI Copilot"}</span>
             </button>
 
             {/* Notification Bell with Toggleable Popover */}
@@ -420,6 +423,9 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
           {children}
         </main>
       </div>
+
+      {/* Embedded Slide-out AI Maintenance Assistant Sidebar Drawer */}
+      <AssistantDrawer />
     </div>
   );
 }

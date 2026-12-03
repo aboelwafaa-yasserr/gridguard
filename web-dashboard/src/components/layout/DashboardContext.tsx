@@ -14,6 +14,11 @@ interface DashboardContextType {
   setActiveTab: (tab: NavTab) => void;
   searchQuery: string;
   setSearchQuery: (q: string) => void;
+  assistantOpen: boolean;
+  setAssistantOpen: (open: boolean) => void;
+  toggleAssistant: () => void;
+  assistantAssetId: number | undefined;
+  setAssistantAssetId: (id: number | undefined) => void;
 }
 
 const DashboardContext = createContext<DashboardContextType | undefined>(undefined);
@@ -23,6 +28,10 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [activeTab, setActiveTab] = useState<NavTab>("inventory");
   const [searchQuery, setSearchQuery] = useState("");
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [assistantAssetId, setAssistantAssetId] = useState<number | undefined>(
+    undefined
+  );
 
   // Sync theme with document element and local storage
   useEffect(() => {
@@ -36,6 +45,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const toggleSidebar = () => setSidebarOpen((prev) => !prev);
+  const toggleAssistant = () => setAssistantOpen((prev) => !prev);
 
   const toggleTheme = () => {
     setTheme((prev) => {
@@ -73,6 +83,11 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
         setActiveTab,
         searchQuery,
         setSearchQuery,
+        assistantOpen,
+        setAssistantOpen,
+        toggleAssistant,
+        assistantAssetId,
+        setAssistantAssetId,
       }}
     >
       {children}
