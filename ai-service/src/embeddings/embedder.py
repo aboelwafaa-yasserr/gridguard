@@ -1,16 +1,38 @@
 import hashlib
+import logging
 import math
 import re
+import time
 from abc import ABC, abstractmethod
 from typing import List, Optional
 from ..config import settings
 from ..schemas.document import DocumentChunk
 
 
+logger = logging.getLogger(__name__)
+
+
+_RATE_LIMIT_MARKERS = ("429", "quota", "rate limit", "rate-limit", "resourceexhausted", "resource exhausted")
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    """Detect provider throttling / quota errors without depending on SDK-specific types."""
+    text = f"{type(exc).__name__} {exc}".lower()
+    return any(marker in text for marker in _RATE_LIMIT_MARKERS)
+
+
 class BaseEmbedder(ABC):
     """
     Abstract interface for generating vector embeddings from text strings.
+
+    Every concrete embedder declares a stable `model_id` and output `dimension`.
+    The vector store uses these to refuse mixing embeddings produced by different
+    models: a silent model/dimension mismatch would corrupt cosine ranking and
+    make document embeddings incomparable with query embeddings.
     """
+
+    model_id: str = "unknown"
+    dimension: Optional[int] = None
 
     @abstractmethod
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
@@ -31,6 +53,7 @@ class MockEmbedder(BaseEmbedder):
 
     def __init__(self, dimension: int = 384):
         self.dimension = dimension
+        self.model_id = f"mock-sha256-{dimension}"
 
     def _generate_vector(self, text: str) -> List[float]:
         cleaned = text.strip().lower()
@@ -63,15 +86,30 @@ class MockEmbedder(BaseEmbedder):
 
 class GeminiEmbedder(BaseEmbedder):
     """
-    Embedding generator using Google Gemini's text-embedding-004 model.
+    Embedding generator using Google Gemini's embedding model
+    (configured via EMBEDDING_MODEL_NAME, default `models/gemini-embedding-001`).
+
+    Requests are throttled and retried with exponential backoff so that bulk manual
+    ingestion respects provider per-minute quota limits (e.g. the Gemini free tier
+    caps `embed_content` at 100 requests/minute) instead of aborting mid-ingestion.
     """
 
     def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None):
         self.api_key = api_key or settings.GEMINI_API_KEY
         self.model_name = model_name or settings.EMBEDDING_MODEL_NAME
+        # gemini-embedding-001 emits 3072-dim vectors; identity is pinned so the
+        # vector store can detect a provider/model switch against a persisted index.
+        self.dimension = 3072
+        self.model_id = self.model_name
 
         if not self.api_key:
             raise ValueError("GEMINI_API_KEY is not configured in settings or environment.")
+
+        self.batch_size = max(1, int(settings.EMBEDDING_BATCH_SIZE))
+        self.min_interval_sec = max(0.0, float(settings.EMBEDDING_MIN_INTERVAL_SEC))
+        self.max_retries = max(0, int(settings.EMBEDDING_MAX_RETRIES))
+        self.retry_base_delay_sec = max(0.0, float(settings.EMBEDDING_RETRY_BASE_DELAY_SEC))
+        self._last_request_ts = 0.0
 
         try:
             import google.generativeai as genai
@@ -83,33 +121,92 @@ class GeminiEmbedder(BaseEmbedder):
                 "Install it using: pip install google-generativeai"
             )
 
+    def _throttle(self, n_items: int) -> None:
+        """Rate-limit outbound calls so bulk ingestion stays within provider quotas."""
+        if self.min_interval_sec <= 0:
+            return
+        target = self._last_request_ts + self.min_interval_sec * max(1, n_items)
+        now = time.monotonic()
+        if now < target:
+            time.sleep(target - now)
+        self._last_request_ts = time.monotonic()
+
+    def _embed_batch(self, batch: List[str], task_type: str) -> List[List[float]]:
+        """Embed one batch with throttling and exponential-backoff retry on quota errors."""
+        last_exc: Optional[Exception] = None
+        for attempt in range(self.max_retries + 1):
+            self._throttle(len(batch))
+            try:
+                response = self._client.embed_content(
+                    model=self.model_name,
+                    content=batch,
+                    task_type=task_type,
+                )
+                embs = response.get("embedding", [])
+                results: List[List[float]] = []
+                for e in embs:
+                    if isinstance(e, dict) and "values" in e:
+                        e = e["values"]
+                    results.append(e)
+                return results
+            except Exception as exc:  # noqa: BLE001 - retry on quota, re-raise otherwise
+                last_exc = exc
+                if not _is_rate_limit_error(exc) or attempt == self.max_retries:
+                    raise
+                delay = self.retry_base_delay_sec * (2 ** attempt)
+                logger.warning(
+                    "Gemini embedding rate-limited (attempt %d/%d); retrying in %.1fs.",
+                    attempt + 1,
+                    self.max_retries,
+                    delay,
+                )
+                time.sleep(delay)
+        raise last_exc  # pragma: no cover - defensive, loop always returns/raises
+
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        results = []
-        batch_size = 25
-        for i in range(0, len(texts), batch_size):
-            batch = texts[i : i + batch_size]
-            response = self._client.embed_content(
-                model=self.model_name,
-                content=batch,
-                task_type="retrieval_document",
-            )
-            embs = response.get("embedding", [])
-            for e in embs:
-                if isinstance(e, dict) and "values" in e:
-                    e = e["values"]
-                results.append(e)
+        results: List[List[float]] = []
+        for i in range(0, len(texts), self.batch_size):
+            batch = texts[i : i + self.batch_size]
+            results.extend(self._embed_batch(batch, task_type="retrieval_document"))
         return results
 
     def embed_query(self, text: str) -> List[float]:
-        response = self._client.embed_content(
-            model=self.model_name,
-            content=text,
-            task_type="retrieval_query",
-        )
-        emb = response.get("embedding", [])
-        if isinstance(emb, dict) and "values" in emb:
-            emb = emb["values"]
-        return emb
+        embs = self._embed_batch([text], task_type="retrieval_query")
+        return embs[0] if embs else []
+
+
+class OnnxMiniLMEmbedder(BaseEmbedder):
+    """
+    Offline semantic embedding generator backed by ChromaDB's bundled ONNX
+    `all-MiniLM-L6-v2` (384-dim).
+
+    No API key and no network on the query path: the model is fetched once and
+    then served fully locally, so retrieval latency is deterministic and free of
+    provider throttling. Documents and queries MUST both be embedded with this
+    same model; the vector store enforces that via `model_id`/`dimension`.
+    """
+
+    model_id = "all-MiniLM-L6-v2"
+    dimension = 384
+
+    def __init__(self):
+        try:
+            from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+        except ImportError as exc:  # pragma: no cover - depends on chromadb install
+            raise ImportError(
+                "chromadb with ONNX support is required for the local all-MiniLM-L6-v2 "
+                "embedder (install chromadb>=0.4)."
+            ) from exc
+        self._ef = ONNXMiniLM_L6_V2()
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        if not texts:
+            return []
+        return [[float(x) for x in vec] for vec in self._ef(list(texts))]
+
+    def embed_query(self, text: str) -> List[float]:
+        vectors = self._ef([text])
+        return [float(x) for x in vectors[0]] if vectors else []
 
 
 class OpenAIEmbedder(BaseEmbedder):
@@ -120,6 +217,8 @@ class OpenAIEmbedder(BaseEmbedder):
     def __init__(self, api_key: Optional[str] = None, model_name: str = "text-embedding-3-small"):
         self.api_key = api_key or settings.OPENAI_API_KEY
         self.model_name = model_name
+        self.dimension = 1536  # text-embedding-3-small output size
+        self.model_id = self.model_name
 
         if not self.api_key:
             raise ValueError("OPENAI_API_KEY is not configured in settings or environment.")
@@ -145,17 +244,41 @@ class OpenAIEmbedder(BaseEmbedder):
 def get_embedder(provider: Optional[str] = None) -> BaseEmbedder:
     """
     Factory function returning the configured BaseEmbedder instance.
-    Falls back gracefully to MockEmbedder if remote credentials are not supplied.
+
+    Supported providers (selected via `EMBEDDING_PROVIDER` or the `provider` arg):
+      - "onnx":   local, offline Chroma ONNX `all-MiniLM-L6-v2` (384-dim). No API key,
+                  no network on the query path; the recommended production default.
+      - "gemini": Google `models/gemini-embedding-001` (3072-dim) via the API; kept as
+                  an alternative provider and switchable purely through configuration.
+      - "openai": OpenAI embeddings API.
+      - "mock":   deterministic hash vectors for unit tests / CI only.
+
+    A missing credential is never allowed to silently degrade retrieval quality:
+    falling back to MockEmbedder is logged as a warning because its hash-based vectors
+    are not semantically meaningful and do not share the persisted index's dimension.
     """
     selected_provider = (provider or settings.EMBEDDING_PROVIDER).lower()
 
-    if selected_provider == "gemini":
+    if selected_provider == "onnx":
+        # Local model: no credentials required, fails loudly if chromadb ONNX is missing.
+        return OnnxMiniLMEmbedder()
+    elif selected_provider == "gemini":
         if settings.GEMINI_API_KEY:
             return GeminiEmbedder()
+        logger.warning(
+            "EMBEDDING_PROVIDER='gemini' but GEMINI_API_KEY is not set; "
+            "falling back to MockEmbedder. Semantic retrieval quality and vector "
+            "dimension compatibility with the persisted index are NOT guaranteed."
+        )
         return MockEmbedder()
     elif selected_provider == "openai":
         if settings.OPENAI_API_KEY:
             return OpenAIEmbedder()
+        logger.warning(
+            "EMBEDDING_PROVIDER='openai' but OPENAI_API_KEY is not set; "
+            "falling back to MockEmbedder. Semantic retrieval quality and vector "
+            "dimension compatibility with the persisted index are NOT guaranteed."
+        )
         return MockEmbedder()
     else:
         return MockEmbedder()

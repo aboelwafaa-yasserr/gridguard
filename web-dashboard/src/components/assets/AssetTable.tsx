@@ -34,6 +34,7 @@ export function AssetTable() {
   const [page, setPage] = useState(1);
   const [limit, setLimit] = useState(25);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   // Filters
   const [debouncedSearch, setDebouncedSearch] = useState("");
@@ -60,6 +61,7 @@ export function AssetTable() {
   // Fetch asset inventory from API
   const loadData = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await fetchAssets({
         page,
@@ -73,6 +75,9 @@ export function AssetTable() {
       setTotal(res.total);
     } catch (err) {
       console.error("Failed to fetch assets", err);
+      setError(
+        err instanceof Error ? err.message : "Failed to load asset inventory."
+      );
     } finally {
       setLoading(false);
     }
@@ -89,11 +94,12 @@ export function AssetTable() {
     }
     setIsDeleting(id);
     try {
-      const ok = await deleteAsset(id);
-      if (ok) {
-        setAssets((prev) => prev.filter((a) => a.id !== id));
-        setTotal((prev) => prev - 1);
-      }
+      await deleteAsset(id);
+      setAssets((prev) => prev.filter((a) => a.id !== id));
+      setTotal((prev) => prev - 1);
+    } catch (err) {
+      console.error("Failed to delete asset", err);
+      setError(err instanceof Error ? err.message : "Failed to delete asset.");
     } finally {
       setIsDeleting(null);
     }
@@ -138,13 +144,20 @@ export function AssetTable() {
   // Filter tab counts
   const filterTabs = [
     { label: "All Equipment", value: "ALL", count: total },
-    { label: "Active", value: "Active", count: assets.filter((a) => a.status === "Active").length || 488 },
-    { label: "Maintenance", value: "Maintenance", count: assets.filter((a) => a.status === "Maintenance").length || 27 },
-    { label: "Critical Faults", value: "Fault", count: assets.filter((a) => a.status === "Fault").length || 9 },
+    { label: "Active", value: "Active", count: assets.filter((a) => a.status === "Active").length },
+    { label: "Maintenance", value: "Maintenance", count: assets.filter((a) => a.status === "Maintenance").length },
+    { label: "Critical Faults", value: "Fault", count: assets.filter((a) => a.status === "Fault").length },
   ];
 
   return (
     <div className="space-y-5">
+      {error && (
+        <div className="p-3.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-300 text-xs flex items-start gap-2.5">
+          <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
+          <span>{error}</span>
+        </div>
+      )}
+
       {/* Top Filter Tabs Bar (Generous pill spacing) */}
       <div className="flex flex-wrap items-center gap-2.5">
         {filterTabs.map((tab) => {

@@ -33,6 +33,10 @@ def validate_provenance(metadata: Dict[str, Any]) -> Dict[str, Any]:
         raise ProvenanceValidationError("Missing verified 'filename' (or 'document_name') in chunk metadata.")
 
     raw_page = metadata.get("page_num")
+    # Reject non-integral page numbers instead of silently truncating them (3.5 -> 3),
+    # which would emit a citation pointing at the wrong physical page.
+    if isinstance(raw_page, float) and not raw_page.is_integer():
+        raise ProvenanceValidationError(f"Invalid 'page_num' value: {raw_page!r}")
     try:
         page_num = int(raw_page)
     except (TypeError, ValueError) as exc:

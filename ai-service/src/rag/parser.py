@@ -9,10 +9,16 @@ substation equipment manuals and OEM datasheets (ABB, Siemens, Schneider Electri
 """
 
 from pathlib import Path
+import logging
 import re
 from typing import Any, Dict, List, Optional, Union
 import pymupdf
 from pydantic import BaseModel, Field, field_validator
+
+from ..config import settings
+
+
+logger = logging.getLogger(__name__)
 
 
 OEM_PATTERNS: Dict[str, str] = {
@@ -202,28 +208,61 @@ class PDFManualParser:
         return {"fault_codes": faults, "model_numbers": models}
 
     @staticmethod
-    def _extract_tables_from_page(page: pymupdf.Page, page_num: int) -> List[ExtractedTable]:
-        """Extract structured tables from a PyMuPDF page and convert to Markdown."""
+    def _extract_tables_from_page(
+        page: pymupdf.Page,
+        page_num: int,
+        max_rows: Optional[int] = None,
+    ) -> List[ExtractedTable]:
+        """
+        Extract structured tables from a PyMuPDF page and convert to Markdown.
+
+        Hardened against pathological OEM PDF layouts:
+          - `use_layout=False` skips PyMuPDF's slow ONNX layout model (get_layout()),
+            which is extremely slow and can hang on large vector-heavy manuals.
+          - Table *detection* and each individual table *extraction* are isolated, so a
+            single irregular table never aborts text/metadata extraction for the page.
+          - Oversized tables (above `max_rows`) are skipped to bound memory/latency.
+
+        Text and page-level provenance extraction are performed by the caller and are
+        never affected by a table-extraction failure.
+        """
         extracted: List[ExtractedTable] = []
+        row_limit = max_rows if max_rows is not None else settings.TABLE_EXTRACTION_MAX_ROWS
+
         try:
-            finder = page.find_tables()
-            if finder and finder.tables:
-                for table in finder.tables:
-                    raw_rows = table.extract()
-                    if not raw_rows:
-                        continue
-                    headers = [str(cell or "").strip() for cell in raw_rows[0]]
-                    rows = [
-                        [str(cell or "").strip() for cell in row]
-                        for row in raw_rows[1:]
-                    ]
-                    if any(headers) or any(any(r) for r in rows):
-                        tbl = ExtractedTable(page_num=page_num, headers=headers, rows=rows)
-                        tbl.to_markdown()
-                        extracted.append(tbl)
-        except Exception:
-            # Irregular PDF geometry should not abort text extraction for the page.
-            return []
+            finder = page.find_tables(use_layout=False)
+        except Exception as exc:  # noqa: BLE001 - degrade gracefully to text-only
+            logger.warning("Table detection failed on page %s: %s", page_num, exc)
+            return extracted
+
+        if not finder or not finder.tables:
+            return extracted
+
+        for table in finder.tables:
+            try:
+                raw_rows = table.extract()
+                if not raw_rows:
+                    continue
+                if row_limit and len(raw_rows) > row_limit:
+                    logger.debug(
+                        "Skipping oversized table (%d rows) on page %s.",
+                        len(raw_rows),
+                        page_num,
+                    )
+                    continue
+                headers = [str(cell or "").strip() for cell in raw_rows[0]]
+                rows = [
+                    [str(cell or "").strip() for cell in row]
+                    for row in raw_rows[1:]
+                ]
+                if any(headers) or any(any(r) for r in rows):
+                    tbl = ExtractedTable(page_num=page_num, headers=headers, rows=rows)
+                    tbl.to_markdown()
+                    extracted.append(tbl)
+            except Exception as exc:  # noqa: BLE001 - isolate per-table failures
+                logger.warning("Skipping unparsable table on page %s: %s", page_num, exc)
+                continue
+
         return extracted
 
     def _parse_document(
@@ -246,7 +285,11 @@ class PDFManualParser:
             page_num = idx + 1
             raw_text = (page.get_text("text") or "").strip()
             section_header = self.detect_section_header(raw_text)
-            tables = self._extract_tables_from_page(page, page_num) if extract_tables else []
+            tables = (
+                self._extract_tables_from_page(page, page_num)
+                if (extract_tables and settings.EXTRACT_TABLES_ENABLED)
+                else []
+            )
             tables_count += len(tables)
 
             combined_for_entities = raw_text + "\n" + "\n".join(t.to_markdown() for t in tables)

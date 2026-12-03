@@ -1,4 +1,5 @@
 import json
+import logging
 from typing import Any, Dict, List, Optional
 import chromadb
 from chromadb.config import Settings as ChromaSettings
@@ -8,10 +9,29 @@ from .embeddings.embedder import BaseEmbedder, get_embedder
 from .schemas.document import Citation, DocumentChunk
 
 
+logger = logging.getLogger(__name__)
+
+
+class EmbeddingModelMismatchError(ValueError):
+    """
+    Raised when the active embedder does not match the embedding model/dimension
+    that the persisted collection was built with.
+
+    Mixing embeddings from a different model (or a different output dimension) is
+    never safe: cosine similarity between vectors from two different models is
+    meaningless and would silently return corrupt rankings. We fail fast instead.
+    """
+
+
 class VectorStoreManager:
     """
     Manages persistent ChromaDB vector storage with cosine distance metric
     for substation equipment manuals and datasheets.
+
+    The collection's metadata records the embedding `model_id` and `dimension`
+    that produced its vectors. On open, the configured embedder is verified
+    against that identity so a provider/model switch (e.g. Gemini 3072-dim vs
+    ONNX `all-MiniLM-L6-v2` 384-dim) can never silently mix incompatible indices.
     """
 
     def __init__(
@@ -30,11 +50,79 @@ class VectorStoreManager:
             settings=ChromaSettings(anonymized_telemetry=False),
         )
 
-        # Enforce cosine distance metric for technical document similarity
+        # Enforce cosine distance metric and record the embedding identity.
+        # `get_or_create_collection` keeps the existing metadata of a pre-existing
+        # collection, so for a legacy collection the identity is verified below.
         self.collection = self.client.get_or_create_collection(
             name=self.collection_name,
-            metadata={"hnsw:space": "cosine"},
+            metadata=self._embedding_metadata(),
         )
+        self._verify_embedding_identity()
+
+    def _embedding_metadata(self) -> Dict[str, Any]:
+        """Build collection metadata carrying the cosine metric and embedder identity."""
+        meta: Dict[str, Any] = {"hnsw:space": "cosine"}
+        model_id = getattr(self.embedder, "model_id", None)
+        dimension = getattr(self.embedder, "dimension", None)
+        if model_id:
+            meta["embedding_model"] = str(model_id)
+        if dimension:
+            meta["embedding_dimension"] = int(dimension)
+        return meta
+
+    def _verify_embedding_identity(self) -> None:
+        """
+        Refuse to open a collection whose recorded embedding model/dimension does
+        not match the configured embedder. Legacy collections created before this
+        guard are logged (not blocked) so existing indices keep working.
+        """
+        existing = dict(self.collection.metadata or {})
+        existing_model = existing.get("embedding_model")
+        existing_dim = existing.get("embedding_dimension")
+        current_model = getattr(self.embedder, "model_id", None)
+        current_dim = getattr(self.embedder, "dimension", None)
+
+        if existing_model is None and existing_dim is None:
+            if self.collection.count() > 0:
+                logger.warning(
+                    "Collection '%s' has no recorded embedding identity; cannot verify it "
+                    "was built with model '%s' (%s-dim). Re-index after switching providers.",
+                    self.collection_name,
+                    current_model,
+                    current_dim,
+                )
+            return
+
+        if (
+            existing_dim is not None
+            and current_dim is not None
+            and int(existing_dim) != int(current_dim)
+        ):
+            raise EmbeddingModelMismatchError(
+                f"Collection '{self.collection_name}' was built with {existing_dim}-dim "
+                f"embeddings ('{existing_model}') but the configured embedder '{current_model}' "
+                f"produces {current_dim}-dim vectors. Re-index the collection before switching models."
+            )
+
+        if existing_model is not None and current_model and str(existing_model) != str(current_model):
+            raise EmbeddingModelMismatchError(
+                f"Collection '{self.collection_name}' was built with embedding model "
+                f"'{existing_model}' but '{current_model}' is configured. "
+                f"Re-index the collection before switching embedding models."
+            )
+
+    def validate_embedding_dimension(self, vectors: List[List[float]]) -> None:
+        """Ensure every vector matches the embedder's declared output dimension."""
+        expected = getattr(self.embedder, "dimension", None)
+        if not expected:
+            return
+        for vec in vectors:
+            if len(vec) != int(expected):
+                raise EmbeddingModelMismatchError(
+                    f"Embedding dimension {len(vec)} does not match embedder "
+                    f"'{getattr(self.embedder, 'model_id', 'unknown')}' ({expected}-dim). "
+                    "Document and query embeddings must come from the same model."
+                )
 
     def add_chunks(
         self,
@@ -51,6 +139,9 @@ class VectorStoreManager:
         if embeddings is None:
             texts = [c.chunk_text for c in chunks]
             embeddings = self.embedder.embed_documents(texts)
+
+        # Guard against indexing vectors from a different model/dimension
+        self.validate_embedding_dimension(embeddings)
 
         ids = [c.chunk_id for c in chunks]
         documents = [c.chunk_text for c in chunks]
@@ -92,6 +183,9 @@ class VectorStoreManager:
 
         if query_embedding is None:
             query_embedding = self.embedder.embed_query(query)
+
+        # Query vectors must come from the same model as the indexed documents
+        self.validate_embedding_dimension([query_embedding])
 
         query_args: Dict[str, Any] = {
             "query_embeddings": [query_embedding],
@@ -166,7 +260,7 @@ class VectorStoreManager:
         self.client.delete_collection(self.collection_name)
         self.collection = self.client.get_or_create_collection(
             name=self.collection_name,
-            metadata={"hnsw:space": "cosine"},
+            metadata=self._embedding_metadata(),
         )
 
 

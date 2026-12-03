@@ -27,7 +27,7 @@ def extract_page_content_and_media(
     # 2. Extract structured tables using PyMuPDF TableFinder
     tables_markdown: List[str] = []
     try:
-        table_finder = page.find_tables()
+        table_finder = page.find_tables(use_layout=False)
         if table_finder and table_finder.tables:
             for tab in table_finder.tables:
                 md_tab = tab.to_markdown()

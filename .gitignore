@@ -91,3 +91,7 @@ ai-service/data/
 ai-service/data/raw/*.csv
 data/raw/*.csv
 
+# Secrets: TLS private keys/certs and MQTT credential bootstrap
+deployments/emqx/certs/
+deployments/emqx/auth_bootstrap.csv
+

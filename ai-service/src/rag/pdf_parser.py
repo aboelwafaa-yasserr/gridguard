@@ -114,7 +114,7 @@ class MultimodalPDFParser:
         # 2. Extract tables via PyMuPDF find_tables()
         extracted_tables: List[ExtractedTable] = []
         try:
-            tab_finder = page.find_tables()
+            tab_finder = page.find_tables(use_layout=False)
             if tab_finder and tab_finder.tables:
                 for tab in tab_finder.tables:
                     raw_data = tab.extract()

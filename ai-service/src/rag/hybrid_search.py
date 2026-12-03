@@ -48,6 +48,25 @@ class HybridSearchResponse(BaseModel):
     citations: List[Citation] = Field(default_factory=list)
 
 
+class HybridSearchDiagnostics(BaseModel):
+    """
+    Per-engine diagnostic snapshot exposing the raw Dense and BM25 candidate lists
+    (rank / score / page / manual_id / text) alongside the post-fusion ranking.
+
+    Read-only: it reuses the existing _dense_search / BM25Retriever.search /
+    reciprocal_rank_fusion paths and does NOT alter the RRF algorithm.
+    """
+
+    query: str
+    total_indexed_chunks: int
+    candidate_k: int
+    dense_count: int
+    bm25_count: int
+    dense_results: List[Dict[str, Any]] = Field(default_factory=list)
+    bm25_results: List[Dict[str, Any]] = Field(default_factory=list)
+    fused_results: List[HybridSearchResult] = Field(default_factory=list)
+
+
 class HybridRetriever:
     """
     Hybrid Retrieval Engine unifying:
@@ -322,6 +341,76 @@ class HybridRetriever:
                 )
             )
         return results
+
+    def search_diagnostics(
+        self,
+        query: str,
+        candidate_k: int = 20,
+        filter_dict: Optional[Dict[str, Any]] = None,
+    ) -> HybridSearchDiagnostics:
+        """
+        Return the raw pre-fusion candidate lists from each engine (Dense, BM25)
+        plus the RRF-fused ranking, for relevance inspection and debugging.
+
+        This is a read-only diagnostic surface: it calls the same `_dense_search`,
+        `BM25Retriever.search`, and `reciprocal_rank_fusion` used by `search()`
+        and does not modify the fusion algorithm or scoring.
+        """
+        total_indexed = max(self.vector_store.count(), self.bm25.count())
+        clean_query = (query or "").strip()
+
+        dense_hits = (
+            self._dense_search(query=clean_query, candidate_k=candidate_k, filter_dict=filter_dict)
+            if clean_query and total_indexed > 0
+            else []
+        )
+        bm25_hits = (
+            self.bm25.search(query=clean_query, top_k=candidate_k, filter_dict=filter_dict)
+            if clean_query and total_indexed > 0
+            else []
+        )
+
+        fused = self.reciprocal_rank_fusion(
+            dense_results=dense_hits,
+            bm25_results=bm25_hits,
+            rrf_k=self.rrf_k,
+            dense_weight=self.dense_weight,
+            bm25_weight=self.bm25_weight,
+        )
+
+        dense_rows = [
+            {
+                "rank": int(d["rank"]),
+                "chunk_id": d["chunk_id"],
+                "score": float(d["score"]),
+                "manual_id": d["metadata"].get("manual_id"),
+                "page_num": d["metadata"].get("page_num"),
+                "text": d["text"],
+            }
+            for d in dense_hits
+        ]
+        bm25_rows = [
+            {
+                "rank": int(b.rank),
+                "chunk_id": b.chunk_id,
+                "score": float(b.score),
+                "manual_id": b.metadata.get("manual_id"),
+                "page_num": b.metadata.get("page_num"),
+                "text": b.text,
+            }
+            for b in bm25_hits
+        ]
+
+        return HybridSearchDiagnostics(
+            query=clean_query,
+            total_indexed_chunks=total_indexed,
+            candidate_k=candidate_k,
+            dense_count=len(dense_rows),
+            bm25_count=len(bm25_rows),
+            dense_results=dense_rows,
+            bm25_results=bm25_rows,
+            fused_results=fused,
+        )
 
     def search(
         self,
