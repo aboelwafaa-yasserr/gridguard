@@ -449,3 +449,40 @@ def test_manual_pdf_endpoint_traversal_protection_and_real_serve(db_session):
             assert ok.content.startswith(b"%PDF")
     finally:
         app.dependency_overrides.clear()
+
+
+def test_proxy_forwards_previous_query_and_language_for_arabic_followups(db_session):
+    captured: Dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "query": captured["query"],
+                "answer": "قيمة BDV أكبر من 50kV (rms)",
+                "citations": [],
+                "images": [],
+                "is_grounded": True,
+                "max_similarity": 0.72,
+            },
+        )
+
+    client = _make_client(db_session, httpx.MockTransport(handler))
+    try:
+        tech = db_session["technician"]
+        res = client.post(
+            "/api/v1/ai/assistant/query",
+            headers=_auth_header(tech),
+            json={
+                "query": "ممكن تشرحلي بي العربي",
+                "previous_query": "<script>x</script>Transformer oil BDV limit",
+                "language": "ar",
+            },
+        )
+        assert res.status_code == status.HTTP_200_OK
+        assert captured["query"] == "ممكن تشرحلي بي العربي"
+        assert captured["previous_query"] == "Transformer oil BDV limit"
+        assert captured["language"] == "ar"
+    finally:
+        app.dependency_overrides.clear()

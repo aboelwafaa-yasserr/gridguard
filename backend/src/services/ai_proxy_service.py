@@ -20,7 +20,7 @@ from ..schemas.ai_assistant import (
 )
 
 
-AI_SERVICE_BASE_URL = os.getenv("AI_SERVICE_URL", "http://localhost:8001").rstrip("/")
+AI_SERVICE_BASE_URL = os.getenv("AI_SERVICE_URL", "http://127.0.0.1:8001").rstrip("/")
 AI_PROXY_TIMEOUT_SECONDS = float(os.getenv("AI_PROXY_TIMEOUT_SECONDS", "4.0"))
 
 # Strict maximum timeout bound (requirements mandate <= 4.0 seconds)
@@ -65,7 +65,7 @@ class AIProxyService:
                     timeout=self.timeout_seconds,
                 )
             else:
-                async with httpx.AsyncClient(timeout=timeout_cfg) as client:
+                async with httpx.AsyncClient(timeout=timeout_cfg, trust_env=False) as client:
                     response = await asyncio.wait_for(
                         client.post(target_url, json=payload),
                         timeout=self.timeout_seconds,
@@ -177,6 +177,10 @@ class AIProxyService:
             "query": request.query,
             "top_k": request.top_k,
         }
+        if request.previous_query:
+            upstream_payload["previous_query"] = request.previous_query
+        if request.language:
+            upstream_payload["language"] = request.language
         if request.manual_id:
             upstream_payload["manual_id"] = request.manual_id
         manufacturer = request.manufacturer or (asset.manufacturer if asset else None)

@@ -46,6 +46,16 @@ class AssistantQueryRequest(BaseModel):
         max_length=1200,
         description="Technical maintenance or troubleshooting question",
     )
+    previous_query: Optional[str] = Field(
+        default=None,
+        max_length=1200,
+        description="Optional prior technical query for conversational follow-up / Arabic explanation",
+    )
+    language: Optional[str] = Field(
+        default=None,
+        max_length=16,
+        description="Optional preferred response language ('en', 'ar', or 'auto')",
+    )
     asset_id: Optional[int] = Field(
         default=None,
         ge=1,
@@ -60,6 +70,26 @@ class AssistantQueryRequest(BaseModel):
     @classmethod
     def _sanitize_query(cls, value: str) -> str:
         return sanitize_query_text(value)
+
+    @field_validator("previous_query")
+    @classmethod
+    def _sanitize_previous_query(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = _CONTROL_CHARS_RE.sub(" ", value)
+        cleaned = _SCRIPT_BLOCK_RE.sub(" ", cleaned)
+        cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+        cleaned = html.unescape(cleaned)
+        cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+        return cleaned[:1000] if len(cleaned) >= 3 else None
+
+    @field_validator("language")
+    @classmethod
+    def _validate_language(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        norm = value.strip().lower()
+        return norm if norm in {"en", "ar", "auto"} else None
 
     @field_validator("manual_id", "manufacturer", "asset_type")
     @classmethod

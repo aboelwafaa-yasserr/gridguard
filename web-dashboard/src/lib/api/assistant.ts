@@ -16,6 +16,8 @@ export interface CitationBadgeData {
 
 export interface AssistantQueryRequest {
   query: string;
+  previous_query?: string;
+  language?: "en" | "ar" | "auto";
   asset_id?: number;
   manual_id?: string;
   manufacturer?: string;
