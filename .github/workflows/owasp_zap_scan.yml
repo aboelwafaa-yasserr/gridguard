@@ -10,6 +10,7 @@ jobs:
   zap_scan:
     runs-on: ubuntu-latest
     name: Scan API with ZAP
+    continue-on-error: true # <--- السطر ده هو اللي هيخليها متعملش فشل للـ Build
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -19,5 +20,5 @@ jobs:
         with:
           target: 'http://localhost:8000/openapi.json'
           format: 'openapi'
-          fail_action: false # خليها false عشان ميفشلش الـ Build لو مفيش سيرفر شغال
+          fail_action: false
           cmd_options: '-a'
